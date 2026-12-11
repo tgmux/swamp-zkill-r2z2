@@ -1,0 +1,13 @@
+type: '@telecommuting/zkill-r2z2'
+typeVersion: 2026.12.11.1
+id: 08ed67b8-4391-4d99-b02c-0c84e6a5b42e
+name: r2z2
+version: 1
+tags: {}
+globalArguments:
+  userAgent: 'swamp-zkill-r2z2/2026.12.11.1 (+https://github.com/tgmux)'
+  baseUrl: 'https://r2z2.zkillboard.com'
+  minIntervalMs: 200
+  maxWaitSeconds: 60
+  headMinIntervalSeconds: 600
+methods: {}
