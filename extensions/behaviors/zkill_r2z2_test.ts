@@ -40,7 +40,8 @@ function entry(sequence: number, killmailId = sequence + 140_000_000) {
       attackers: [{ damage_done: 100, final_blow: true, security_status: 0 }],
     },
     zkb: { totalValue: 10000, npc: false },
-    uploaded_at: 1_797_000_000,
+    // Just published: an old uploaded_at makes follow check for a backlog.
+    uploaded_at: Math.floor(Date.now() / 1000),
     sequence_id: sequence,
   };
 }
@@ -69,7 +70,12 @@ function written(ctx: ReturnType<typeof createModelTestContext>) {
   return out;
 }
 
-const followArgs = { maxKills: 200, maxBacklog: 1000, start: "head" as const };
+const followArgs = {
+  maxKills: 200,
+  maxBacklog: 1000,
+  minRunIntervalSeconds: 120,
+  start: "head" as const,
+};
 
 Deno.test("follow without a cursor starts at the head and stops at the first 404", async () => {
   const r = fakeR2z2({
@@ -508,4 +514,152 @@ Deno.test("a hold recorded for another host is ignored", async () => {
     ctx.context,
   );
   assertEquals(r.seen.length, 1);
+});
+
+Deno.test("an old first kill makes follow check the head and skip a backlog", async () => {
+  const old = {
+    ...entry(10),
+    uploaded_at: Math.floor(Date.now() / 1000) - 3600,
+  };
+  const routes = fakeR2z2({
+    [seq(10)]: json(old),
+    "/ephemeral/sequence.json": json({ sequence: 5000 }),
+    [seq(4000)]: json(entry(4000)),
+    [seq(4001)]: notFound,
+  });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(10) },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: routes.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  const cursor = written(ctx).cursor;
+  assertEquals(cursor.next, 4001);
+  const [gap] = cursor.skipped as Array<{ from: number; to: number }>;
+  assertEquals([gap.from, gap.to], [11, 3999]);
+});
+
+Deno.test("an unusable entry followed by a 404 is not 'caught up', and is skipped after 5 min", async () => {
+  const routes = {
+    [seq(50)]: json({ nonsense: true }),
+    [seq(51)]: notFound,
+    [seq(52)]: notFound,
+    [seq(53)]: json(entry(53)),
+    [seq(54)]: notFound,
+  };
+  // First run: note when it started, move nothing.
+  const r1 = fakeR2z2(routes);
+  const first = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(50), head: freshHead(900) },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r1.fetch, _sleep: noSleep },
+    first.context,
+  );
+  const c1 = written(first).cursor;
+  assertEquals(c1.next, 50);
+  assert(typeof c1.stuckSince === "string");
+  assert(typeof c1.caughtUpAt === "string"); // ended on a 404: throttled too
+  // Five minutes later: skip the unusable entry and the unpublished id.
+  const r2 = fakeR2z2(routes);
+  const second = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      cursor: cursorAt(50, minutesAgo(6)),
+      head: freshHead(900),
+    },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r2.fetch, _sleep: noSleep },
+    second.context,
+  );
+  const c2 = written(second).cursor;
+  assertEquals(c2.next, 54);
+  const gaps = c2.skipped as Array<
+    { from: number; to: number; reason: string }
+  >;
+  assertEquals(gaps.map((g) => [g.from, g.to]), [[50, 50], [51, 52]]);
+  assert(gaps[0].reason.startsWith("unusable entry"));
+});
+
+Deno.test("follow sends nothing within minRunIntervalSeconds of reaching the head", async () => {
+  const r = fakeR2z2({});
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      cursor: { ...cursorAt(100), caughtUpAt: new Date().toISOString() },
+    },
+  });
+  const result = await behavior.methods.follow.execute(
+    { ...followArgs, minRunIntervalSeconds: 120, _fetch: r.fetch },
+    ctx.context,
+  );
+  assertEquals(r.seen.length, 0);
+  assertEquals(result.dataHandles.length, 0);
+});
+
+Deno.test("reaching the head records caughtUpAt", async () => {
+  const r = fakeR2z2({ [seq(500)]: json(entry(500)), [seq(501)]: notFound });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(500) },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  assert(typeof written(ctx).cursor.caughtUpAt === "string");
+});
+
+Deno.test("if other behaviors' holds can't be read, nothing is sent", async () => {
+  const r = fakeR2z2({});
+  const ctx = createModelTestContext({ globalArgs });
+  const failing = {
+    ...ctx.context,
+    queryData: () => Promise.reject(new Error("datastore unavailable")),
+  };
+  await assertRejects(
+    () =>
+      behavior.methods.follow.execute(
+        { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+        failing,
+      ),
+    Error,
+    "not contacting zKillboard",
+  );
+  assertEquals(r.seen.length, 0);
+});
+
+Deno.test("follow polls again once minRunIntervalSeconds has passed", async () => {
+  const r = fakeR2z2({ [seq(100)]: notFound });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      cursor: { ...cursorAt(100), caughtUpAt: minutesAgo(3) },
+    },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  assertEquals(r.seen.length, 1);
+});
+
+Deno.test("a run stopped by an unusable entry and a 404 also waits minRunIntervalSeconds", async () => {
+  const r = fakeR2z2({
+    [seq(60)]: json({ nonsense: true }),
+    [seq(61)]: notFound,
+  });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(60), head: freshHead(900) },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  assert(typeof written(ctx).cursor.caughtUpAt === "string");
 });

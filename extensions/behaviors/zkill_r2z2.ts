@@ -79,7 +79,21 @@ const Entry = z.looseObject({
   killmail_id: z.number().int().positive(),
   hash: z.string().regex(/^[0-9a-f]{40}$/),
   esi: EsiKillmail,
-  zkb: z.looseObject({}).optional(),
+  zkb: z.looseObject({
+    locationID: z.number().nullable().optional(),
+    hash: z.string().nullable().optional(),
+    fittedValue: z.number().nullable().optional(),
+    droppedValue: z.number().nullable().optional(),
+    destroyedValue: z.number().nullable().optional(),
+    totalValue: z.number().nullable().optional(),
+    points: z.number().nullable().optional(),
+    npc: z.boolean().nullable().optional(),
+    solo: z.boolean().nullable().optional(),
+    awox: z.boolean().nullable().optional(),
+    labels: z.array(z.string()).nullable().optional(),
+  }).optional().describe(
+    "zKillboard's metadata: ISK values, points, npc/solo/awox flags, labels",
+  ),
   uploaded_at: z.number().optional(),
   sequence_id: z.number().int().positive(),
   sequence_updated: z.number().optional(),
@@ -94,7 +108,10 @@ const Skip = z.object({
   reason: z.string(),
   at: z.string(),
   lastKillTimeBefore: z.string().nullable().default(null).describe(
-    "killmail_time of the last kill stored before the gap: the gap's kills are after it (use with the history files)",
+    "killmail_time of the last kill stored before the gap. Sequence order is upload order, so the gap's kills were uploaded after lastUploadedAtBefore but may have happened earlier",
+  ),
+  lastUploadedAtBefore: z.string().nullable().default(null).describe(
+    "When zKillboard published the last kill stored before the gap",
   ),
 });
 
@@ -109,6 +126,12 @@ const CursorRecord = z.object({
   ),
   stuckSince: z.string().nullable().default(null).describe(
     "Since when the cursor has returned 404 with no kill fetched; after 5 min follow checks whether it was skipped over",
+  ),
+  caughtUpAt: z.string().nullable().default(null).describe(
+    "When a follow run last ended on a 404 (the head, or a missing id after unusable entries); the next run waits minRunIntervalSeconds after it",
+  ),
+  skippedDropped: z.number().int().default(0).describe(
+    "Gap records dropped from skipped because only the last 50 are kept",
   ),
   skipped: z.array(Skip).describe(
     "Recent sequence ranges skipped (expired, never published, unusable, or over maxBacklog); fill them from the history files",
@@ -201,6 +224,10 @@ const FollowArgs = z.object({
   maxBacklog: z.number().int().min(51).max(10_000).default(1000).describe(
     "If the cursor is further behind the head than this, skip ahead and record the gap: bulk catch-up belongs to the history files, not the live feed",
   ),
+  minRunIntervalSeconds: z.number().int().min(60).max(3600).default(120)
+    .describe(
+      "After a run that reached the head, the next run sends nothing until this long has passed: each such run ends with a 404, and zKillboard blocks IPs for excessive 404s",
+    ),
   start: z.union([
     z.string().regex(/^(head|[1-9]\d*)$/),
     z.number().int().positive(),
@@ -230,11 +257,13 @@ type DataHandle = { name: string };
 interface MethodContext {
   globalArgs: GlobalArgs;
   methodName?: string;
+  definition?: { name?: string };
   signal?: AbortSignal;
   logger: {
     debug(message: string, properties?: Record<string, unknown>): void;
     info(message: string, properties?: Record<string, unknown>): void;
     warning(message: string, properties?: Record<string, unknown>): void;
+    error?(message: string, properties?: Record<string, unknown>): void;
   };
   writeResource: (
     specName: string,
@@ -282,6 +311,7 @@ const UNSTICK_PROBES = 5;
 const MAX_UNUSABLE = 3; // consecutive unusable entries → stop (fail closed)
 const AHEAD_MARGIN = 2_000; // cursor this far past the head → it was set wrong
 const REFRESH_HOLD_EVERY = 100; // requests between re-reads of the shared hold
+const CACHE_LIFETIME = "30d"; // entry-<seq> and history-<day> instances
 const FIRST_DAY = "2007-12-05"; // first day zKillboard has kills for
 
 /**
@@ -400,10 +430,16 @@ async function withClient<T extends MethodResult>(
     log,
   });
   let recordedUntil = started?.until ?? 0;
+  context.logger.info("R2Z2 {method}: starting", { method });
   const run: Run = {
     client,
     host,
-    refreshHold: async () => client.adoptHold(await storedHold(context, host)),
+    refreshHold: async () => {
+      const shared = await storedHold(context, host);
+      client.adoptHold(shared);
+      // Already recorded by whoever wrote it: don't record it again as ours.
+      if (shared) recordedUntil = Math.max(recordedUntil, shared.until);
+    },
     persistHold: async () => {
       const hold = client.hold;
       if (!hold || hold.until <= recordedUntil) return null;
@@ -431,7 +467,10 @@ async function withClient<T extends MethodResult>(
         }
         return handle;
       } catch (err) {
-        context.logger.warning(
+        const log = hold.kind === "block" && context.logger.error
+          ? context.logger.error.bind(context.logger)
+          : context.logger.warning.bind(context.logger);
+        log(
           "could NOT record the {kind} hold until {until}; other runs won't know about it: {error}",
           {
             kind: hold.kind,
@@ -443,23 +482,27 @@ async function withClient<T extends MethodResult>(
       }
     },
   };
+  const summary = (outcome: string) =>
+    context.logger.info(
+      "R2Z2 {method}: {outcome} after {requests} request(s), {notFound} of them 404",
+      {
+        method,
+        outcome,
+        requests: client.requestCount,
+        notFound: client.notFoundCount,
+      },
+    );
   let result: T;
   try {
     result = await fn(run);
   } catch (err) {
     await run.persistHold();
+    summary("failed");
     throw err;
   }
   const holdHandle = await run.persistHold();
   if (holdHandle) result.dataHandles.push(holdHandle);
-  context.logger.info(
-    "R2Z2 {method}: {requests} request(s), {notFound} of them 404",
-    {
-      method,
-      requests: client.requestCount,
-      notFound: client.notFoundCount,
-    },
-  );
+  summary("done");
   return result;
 }
 
@@ -520,7 +563,7 @@ async function getHead(
   try {
     fetched = await run.client.sequence();
   } catch (err) {
-    if (!(err instanceof R2z2HoldError)) {
+    if (!(err instanceof R2z2HoldError) && !context.signal?.aborted) {
       try {
         await context.writeResource("headAttempt", HEAD_ATTEMPT_INSTANCE, {
           url: `${run.client.baseUrl}/ephemeral/sequence.json`,
@@ -530,8 +573,15 @@ async function getHead(
             300,
           ),
         });
-      } catch {
-        // the original error matters more
+      } catch (writeErr) {
+        context.logger.warning(
+          "could not record the failed sequence.json request; the next run may repeat it: {error}",
+          {
+            error: writeErr instanceof Error
+              ? writeErr.message
+              : String(writeErr),
+          },
+        );
       }
     }
     throw err;
@@ -621,15 +671,18 @@ export const behavior = {
       ...keep,
     },
     entry: {
-      description: "One feed entry (GET /ephemeral/{sequence}.json)",
+      description:
+        "One feed entry (GET /ephemeral/{sequence}.json); expires after 30 days",
       schema: EntryRecord,
-      ...keep,
+      lifetime: CACHE_LIFETIME,
+      garbageCollection: 5,
     },
     history: {
       description:
-        "Killmail id to hash for one UTC day (GET /history/{YYYYMMDD}.json)",
+        "Killmail id to hash for one UTC day (GET /history/{YYYYMMDD}.json); expires after 30 days",
       schema: HistoryRecord,
-      ...keep,
+      lifetime: CACHE_LIFETIME,
+      garbageCollection: 5,
     },
     historyTotals: {
       description: "Kills per UTC day (GET /history/totals.json)",
@@ -893,9 +946,9 @@ async function readCursor(context: MethodContext): Promise<Cursor | null> {
   const parsed = CursorRecord.safeParse(raw);
   if (!parsed.success) {
     throw new Error(
-      `the stored cursor does not parse, so follow won't guess where to continue (that would lose its place without a trace). Fix or delete the cursor data. ${
-        parsed.error.message.slice(0, 300)
-      }`,
+      `the stored cursor does not parse, so follow won't guess where to continue (that would lose its place without a trace). Fix it, or delete it with \`swamp data delete ${
+        context.definition?.name ?? "<behavior>"
+      } cursor\`. ${parsed.error.message.slice(0, 300)}`,
     );
   }
   return { ...parsed.data, skipped: [...parsed.data.skipped] };
@@ -909,6 +962,7 @@ async function follow(
   const client = run.client;
   const maxKills = args.maxKills ?? 200;
   const maxBacklog = args.maxBacklog ?? 1000;
+  const minRunMs = (args.minRunIntervalSeconds ?? 120) * 1000;
   const start = String(args.start ?? "head");
 
   const stored = await readCursor(context);
@@ -918,9 +972,43 @@ async function follow(
     lastKillTime: null,
     lastUploadedAt: null,
     stuckSince: null,
+    caughtUpAt: null,
+    skippedDropped: 0,
     skipped: [],
   };
   const original = JSON.stringify({ ...cursor, updatedAt: "" });
+
+  // A run that reached the head ended with a 404: don't poll again too soon.
+  if (stored?.caughtUpAt) {
+    const since = Date.now() - ms(stored.caughtUpAt);
+    if (since >= 0 && since < minRunMs) {
+      const hold = run.client.hold;
+      if (hold && hold.until > Date.now()) {
+        context.logger.warning(
+          "a {kind} hold is in force until {until}: {reason}",
+          {
+            kind: hold.kind,
+            until: new Date(hold.until).toISOString(),
+            reason: hold.reason,
+          },
+        );
+      }
+      context.logger.info(
+        "the last run ended on a 404 at {caughtUpAt}; not polling again before {after} (minRunIntervalSeconds)",
+        {
+          caughtUpAt: stored.caughtUpAt,
+          after: new Date(ms(stored.caughtUpAt) + minRunMs).toISOString(),
+        },
+      );
+      return { dataHandles: [] };
+    }
+  }
+  if (stored && start !== "head") {
+    context.logger.info(
+      "start {start} ignored: a cursor is stored (next {next})",
+      { start, next: stored.next },
+    );
+  }
 
   const skip = (to: number, reason: string) => {
     if (to <= cursor.next) return;
@@ -929,13 +1017,16 @@ async function follow(
     if (last && last.to === from - 1 && last.reason === reason) {
       last.to = to - 1; // merge adjacent gaps of the same kind
     } else {
-      cursor.skipped = [...cursor.skipped, {
+      const all = [...cursor.skipped, {
         from,
         to: to - 1,
         reason,
         at: new Date().toISOString(),
         lastKillTimeBefore: cursor.lastKillTime,
-      }].slice(-SKIPPED_KEPT);
+        lastUploadedAtBefore: cursor.lastUploadedAt,
+      }];
+      cursor.skippedDropped += Math.max(0, all.length - SKIPPED_KEPT);
+      cursor.skipped = all.slice(-SKIPPED_KEPT);
     }
     context.logger.warning(
       "SKIPPED sequences {from}..{to} ({reason}); fill them from the history files",
@@ -946,25 +1037,19 @@ async function follow(
   };
 
   const kills: R2z2Entry[] = [];
-  let caughtUp = false;
+  let stop: "head" | "maxKills" | "unusable" | "error" = "error";
   let firstSequence = 0;
 
   const save = async (): Promise<DataHandle[]> => {
     const handles: DataHandle[] = [];
     const now = new Date().toISOString();
-    const last = kills.at(-1);
-    if (last) {
-      cursor.lastKillTime = last.esi.killmail_time;
-      if (typeof last.uploaded_at === "number") {
-        cursor.lastUploadedAt = new Date(last.uploaded_at * 1000)
-          .toISOString();
-      }
+    if (kills.length > 0) {
       handles.push(
         await context.writeResource("kills", KILLS_INSTANCE, {
           fromSequence: firstSequence,
           nextSequence: cursor.next,
           count: kills.length,
-          caughtUp,
+          caughtUp: stop === "head",
           fetchedAt: now,
           kills,
         }),
@@ -1006,29 +1091,46 @@ async function follow(
     let unusable: string[] = []; // errors of consecutive unusable entries
     let behindChecked = false;
     let stuckChecked = false;
+    let refreshedAt = 0; // request count at the last hold refresh
+    stop = "maxKills";
     while (kills.length < maxKills) {
-      if (
-        client.requestCount > 0 &&
-        client.requestCount % REFRESH_HOLD_EVERY === 0
-      ) {
+      if (client.requestCount - refreshedAt >= REFRESH_HOLD_EVERY) {
+        refreshedAt = client.requestCount;
         await run.refreshHold();
       }
       const seq = cursor.next + unusable.length;
       const resp = await client.entry<unknown>(seq);
       if (resp.status === 404) {
-        if (kills.length > 0 || unusable.length > 0 || stuckChecked) {
+        if (kills.length > 0 || stuckChecked) {
           if (kills.length > 0) cursor.stuckSince = null;
-          caughtUp = true;
+          stop = unusable.length > 0 ? "unusable" : "head";
           break;
         }
+        // Nothing fetched this run: the cursor (or the id after unusable
+        // entries) may be stuck. Note when it started; act after 5 min.
         stuckChecked = true;
-        if (await whenStuck(run, context, cursor, maxBacklog, skip)) continue;
-        caughtUp = true;
+        const moved = await whenStuck(
+          run,
+          context,
+          cursor,
+          maxBacklog,
+          skip,
+          unusable,
+        );
+        if (moved) {
+          unusable = [];
+          continue;
+        }
+        stop = unusable.length > 0 ? "unusable" : "head";
         break;
       }
       const entry = parseEntry(resp.data, seq);
       if (!entry.ok) {
         unusable.push(entry.error);
+        context.logger.warning("sequence {seq}: unusable entry: {error}", {
+          seq,
+          error: entry.error,
+        });
         if (unusable.length >= MAX_UNUSABLE) {
           throw new Error(
             `${unusable.length} consecutive unusable entries from sequence ${cursor.next} (first: ${
@@ -1045,6 +1147,11 @@ async function follow(
       kills.push(entry.value);
       cursor.next = seq + 1;
       cursor.stuckSince = null;
+      cursor.lastKillTime = entry.value.esi.killmail_time;
+      if (typeof entry.value.uploaded_at === "number") {
+        cursor.lastUploadedAt = new Date(entry.value.uploaded_at * 1000)
+          .toISOString();
+      }
       if (!behindChecked) {
         behindChecked = true;
         await checkBehind(run, context, cursor, entry.value, maxBacklog, skip);
@@ -1063,17 +1170,27 @@ async function follow(
     throw err;
   }
 
-  if (!caughtUp) {
+  // Both end on a 404: the next run waits minRunIntervalSeconds.
+  if (stop === "head" || stop === "unusable") {
+    cursor.caughtUpAt = new Date().toISOString();
+  }
+  if (stop === "maxKills") {
     context.logger.warning(
       "stopped at maxKills {maxKills} before reaching the head; run follow more often or raise maxKills",
       { maxKills },
+    );
+  }
+  if (stop === "unusable") {
+    context.logger.warning(
+      "NOT caught up: unusable entries at {next} are followed by a 404; they are skipped once that has lasted 5 min with the head past them",
+      { next: cursor.next },
     );
   }
   context.logger.info("{count} kill(s); next sequence {next}", {
     count: kills.length,
     next: cursor.next,
   });
-  if (caughtUp) context.logger.info("caught up with the feed", {});
+  if (stop === "head") context.logger.info("caught up with the feed", {});
   return { dataHandles: await save() };
 }
 
@@ -1115,12 +1232,13 @@ async function checkBehind(
 }
 
 /**
- * After a 404 at the cursor with no kill fetched in this run. The first time,
- * only note when it started. If it has gone on for 5 min and the head is well
- * past the cursor, the cursor's file was never published or has expired:
- * skip over a backlog, or to the next published sequence (a few probes), or
- * past the probed run of missing ones. Only ids that returned 404 are skipped.
- * Reports whether the cursor moved.
+ * After a 404 with no kill fetched in this run, either at the cursor or right
+ * after `unusable` entries at the cursor. The first time, only note when it
+ * started. If it has gone on for 5 min and the head is well past the cursor,
+ * the 404'd id was never published or has expired: skip over a backlog, or
+ * skip the unusable entries and then to the next published sequence (a few
+ * probes) or past the probed run of missing ones. Only unusable ids and ids
+ * that returned 404 are skipped. Reports whether the cursor moved.
  */
 async function whenStuck(
   run: Run,
@@ -1128,6 +1246,7 @@ async function whenStuck(
   cursor: Cursor,
   maxBacklog: number,
   skip: (to: number, reason: string) => void,
+  unusable: string[],
 ): Promise<boolean> {
   const now = Date.now();
   if (!cursor.stuckSince) {
@@ -1146,37 +1265,37 @@ async function whenStuck(
     });
     return false;
   }
-  const next = cursor.next;
-  if (next > head + AHEAD_MARGIN) {
+  const missing = cursor.next + unusable.length; // the id that returned 404
+  if (missing > head + AHEAD_MARGIN) {
     throw new Error(
-      `the cursor (${next}) is ${
-        next - head
-      } past the feed head (${head}); it was probably started at a wrong sequence. Delete the cursor data and run follow again.`,
+      `the cursor (${missing}) is ${
+        missing - head
+      } past the feed head (${head}); it was probably started at a wrong sequence. Delete it with \`swamp data delete ${
+        context.definition?.name ?? "<behavior>"
+      } cursor\` and run follow again.`,
     );
   }
-  if (head <= next + 2 * POINTER_EVERY) return false; // a quiet feed
+  if (head <= missing + 2 * POINTER_EVERY) return false; // a quiet feed
 
   context.logger.warning(
-    "sequence {next} has returned 404 since {since} while the head is {head}; looking for the next published one (each 404 waits {quietMs} ms)",
-    { next, since: cursor.stuckSince, head, quietMs: AFTER_404_MS },
+    "sequence {missing} has returned 404 since {since} while the head is {head}; looking for the next published one (each 404 waits {quietMs} ms)",
+    { missing, since: cursor.stuckSince, head, quietMs: AFTER_404_MS },
   );
   await run.refreshHold();
-  if (head - next > maxBacklog) {
+  if (head - cursor.next > maxBacklog) {
     skip(
       head - maxBacklog,
       `cursor missing and over maxBacklog behind head ${head}`,
     );
     return true;
   }
-  for (let s = next + 1; s <= next + UNSTICK_PROBES; s++) {
+  if (unusable.length > 0) skip(missing, `unusable entry: ${unusable[0]}`);
+  for (let s = missing + 1; s <= missing + UNSTICK_PROBES; s++) {
     if ((await run.client.entry<unknown>(s)).status === 200) {
       skip(s, "sequence id(s) never published");
       return true;
     }
   }
-  skip(
-    next + UNSTICK_PROBES + 1,
-    "sequence id(s) never published",
-  );
+  skip(missing + UNSTICK_PROBES + 1, "sequence id(s) never published");
   return true;
 }

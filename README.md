@@ -55,16 +55,19 @@ next: ${{ data.latest("r2z2", "cursor").attributes.next }}
 | `history`       | `/history/{YYYYMMDD}.json` (killmail id → hash)          | `history-<YYYYMMDD>` |
 | `historyTotals` | `/history/totals.json` (kills per day)                   | `history-totals`     |
 
-`follow` options: `maxKills` (default 200), `maxBacklog` (default 1000) and
-`start`, where to begin when no cursor is stored: `head` (default) or a sequence
-id (`--input start=100961465`). It is declared as an `action`, since it moves
-the cursor; the other methods are `read`s.
+`follow` options: `maxKills` (default 200), `maxBacklog` (default 1000),
+`minRunIntervalSeconds` (default 120, 60 to 3600) and `start`, where to begin
+when no cursor is stored: `head` (default) or a sequence id
+(`--input start=100961465`; ignored, with a log line, once a cursor is stored).
+It is declared as an `action`, since it moves the cursor; the other methods are
+`read`s.
 
 **Consuming batches.** Each `follow` run that fetched kills writes a new version
 of `kills`; runs that found nothing write none. swamp keeps 100 versions once
 `swamp data gc` runs, so read every version you need before then, not only
 `data.latest`. zKillboard can publish a reprocessed kill again under a new
-sequence id: deduplicate by `killmail_id`.
+sequence id: deduplicate by `killmail_id`. `entry-<sequence>` and
+`history-<YYYYMMDD>` are caches: they expire after 30 days.
 
 ## How it works
 
@@ -79,9 +82,11 @@ already runs, and keep the combined request rate well under 15/s.
   different behaviors add up.
 - **After a 404, 6 s of quiet**, counted from when the 404 arrived. `follow`
   stops at the first 404 (the head of the feed) rather than polling, and records
-  the quiet period so a run started within 6 s waits it out. Schedule `follow`
-  every few minutes (5 or more), not in a tight loop: each run ends with a 404,
-  and zKillboard blocks IPs for "excessive 404 responses".
+  the quiet period so a run started within 6 s waits it out. Each run that
+  reaches the head (or a missing id after an unusable entry) ends with a 404,
+  and zKillboard blocks IPs for "excessive 404 responses", so after such a run
+  `follow` sends nothing for `minRunIntervalSeconds` (default 120): a run
+  started sooner returns at once. Schedule it every few minutes (5 or more).
 - **sequence.json rarely.** zKillboard blocks IPs for excessive sequence.json
   requests too. It is requested at most every `headMinIntervalSeconds` (default
   600, minimum 300), failed attempts included, and a newer stored head from any
@@ -102,21 +107,30 @@ already runs, and keep the combined request rate well under 15/s.
 - **No bulk catch-up from the live feed.** If the cursor is more than
   `maxBacklog` sequences behind the head, `follow` skips ahead and records the
   skipped range in the cursor's `skipped` list, with the time of the last kill
-  stored before it. Fill such gaps from the history files. Feed files last at
-  least 24 h.
-- **Stuck cursors.** A 404 at the cursor can be transient, so `follow` only
-  notes when it started. If the cursor has returned 404 for 5 minutes while the
-  head is well past it (a sequence that was never published), `follow` probes
-  the next five ids and skips to the first one that exists, or past all six that
-  returned 404; only ids that returned 404 are skipped. A cursor far past the
-  head (a wrong `start`) fails the run with a message instead.
-- **Fail closed on bad data.** A single unusable entry is skipped and recorded;
-  three in a row stop the run without skipping them, since the feed format may
-  have changed. A stored cursor that does not parse fails the run instead of
-  starting over at the head.
+  stored before it and when that kill was published (sequence order is upload
+  order, so a gap can hold kills older than that one). Only the last 50 gap
+  records are kept; `skippedDropped` counts the rest. Fill such gaps from the
+  history files. Feed files last at least 24 h.
+- **Stuck cursors.** A 404 at the cursor, or right after an unusable entry at
+  the cursor, can be transient, so `follow` only notes when it started and
+  reports the run as not caught up. If it has lasted 5 minutes while the head is
+  well past it (a sequence that was never published), `follow` skips the
+  unusable entries, probes the next five ids and skips to the first one that
+  exists, or past all six that returned 404; only unusable ids and ids that
+  returned 404 are skipped. A cursor far past the head (a wrong `start`) fails
+  the run with a message instead.
+- **Fail closed on bad data.** An unusable entry is logged, then skipped and
+  recorded once a later entry is usable; three in a row stop the run without
+  skipping them, since the feed format may have changed. A stored cursor that
+  does not parse fails the run instead of starting over at the head.
+- **No back-off for repeated failures.** Three unusable entries in a row, a 4xx
+  other than 403/404/420/429, or a 200 that is not JSON fail every run at the
+  same sequence, one or a few requests a run, until the feed changes or the
+  cursor is moved by hand.
 - **Partial runs.** If a run is blocked or fails partway, the kills fetched
   before that are stored and the cursor moves past them.
-- 5xx responses and network errors are retried twice with backoff; a 5xx with a
+- Each request, response body included, times out after 30 s. 5xx responses,
+  network errors and timeouts are retried twice with backoff; a 5xx with a
   `Retry-After` longer than `maxWaitSeconds` becomes a hold instead.
 - `history` accepts days from 2007-12-05 to today (UTC) and checks the date
   before sending anything.

@@ -82,6 +82,8 @@ export interface R2z2ClientOptions {
   maxWaitSeconds?: number;
   /** Retries for 5xx responses and network errors. Default 2. */
   maxRetries?: number;
+  /** Time limit for one request, response body included; a timeout is retried like a network error. Default 30 s. */
+  requestTimeoutMs?: number;
   /** A pause carried over from an earlier run, honoured before the first request. */
   hold?: Hold | null;
   /** Cancels sleeps and requests. */
@@ -227,6 +229,7 @@ export class R2z2Client {
   readonly #minIntervalMs: number;
   readonly #maxWaitMs: number;
   readonly #maxRetries: number;
+  readonly #timeoutMs: number;
   readonly #signal?: AbortSignal;
   readonly #log: R2z2LogFn;
   readonly #fetch: typeof fetch;
@@ -252,6 +255,7 @@ export class R2z2Client {
     );
     this.#maxWaitMs = (options.maxWaitSeconds ?? 60) * 1000;
     this.#maxRetries = options.maxRetries ?? 2;
+    this.#timeoutMs = options.requestTimeoutMs ?? 30_000;
     this.#signal = options.signal;
     this.#log = options.log ?? (() => {});
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -348,11 +352,11 @@ export class R2z2Client {
 
     for (let attempt = 0;; attempt++) {
       await this.#waitTurn();
-      let resp: Response;
+      let resp: { status: number; headers: Headers; text: string };
       try {
         this.#requests++;
         this.#lastRequestAt = this.#now();
-        resp = await this.#fetch(url, { headers, signal: this.#signal });
+        resp = await this.#send(url, headers);
       } catch (err) {
         if (this.#signal?.aborted || attempt >= this.#maxRetries) throw err;
         const backoff = 2000 * 2 ** attempt;
@@ -369,8 +373,8 @@ export class R2z2Client {
         continue;
       }
 
+      const text = resp.text;
       if (resp.status === 200) {
-        const text = await resp.text();
         let data: T;
         try {
           data = JSON.parse(text) as T;
@@ -391,7 +395,6 @@ export class R2z2Client {
         };
       }
 
-      const text = await resp.text();
       if (resp.status === 404) {
         this.#notFound++;
         // Counted from the response's arrival, so a slow 404 still gets 6 s.
@@ -466,6 +469,46 @@ export class R2z2Client {
         url,
         short(text, 2000),
       );
+    }
+  }
+
+  /**
+   * One request with a time limit covering the response body too, so a
+   * stalled connection can't hang the run (and the behavior's lock).
+   */
+  async #send(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<{ status: number; headers: Headers; text: string }> {
+    const timeout = new AbortController();
+    const timer = setTimeout(
+      () =>
+        timeout.abort(
+          new DOMException(
+            `request timed out after ${this.#timeoutMs} ms`,
+            "TimeoutError",
+          ),
+        ),
+      this.#timeoutMs,
+    );
+    const signal = this.#signal
+      ? AbortSignal.any([this.#signal, timeout.signal])
+      : timeout.signal;
+    try {
+      const resp = await this.#fetch(url, { headers, signal });
+      let text: string;
+      try {
+        text = await resp.text();
+      } catch (err) {
+        // Only a 200 or a 5xx needs its body; for any other status (404, and
+        // above all a block) the status decides, so a failed read must not
+        // turn it into a retried network error.
+        if (resp.status === 200 || resp.status >= 500) throw err;
+        text = "";
+      }
+      return { status: resp.status, headers: resp.headers, text };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

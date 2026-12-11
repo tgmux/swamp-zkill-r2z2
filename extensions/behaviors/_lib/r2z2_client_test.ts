@@ -330,3 +330,62 @@ Deno.test("adoptHold takes a later hold and keeps the block count", () => {
   assertEquals(cl.hold?.kind, "block");
   assertEquals(cl.hold?.blocks, 2);
 });
+
+Deno.test("a stalled request times out and is retried like a network error", async () => {
+  const c = clock();
+  let calls = 0;
+  const fetchFn = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    calls++;
+    if (calls === 1) {
+      // Never answers; only the time limit ends it.
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal!.reason),
+        );
+      });
+    }
+    return Promise.resolve(Response.json({ sequence: 42 }));
+  }) as typeof fetch;
+  const client = new R2z2Client({
+    userAgent: UA,
+    fetch: fetchFn,
+    sleep: c.sleep,
+    now: c.now,
+    requestTimeoutMs: 20,
+  });
+  const resp = await client.sequence();
+  assertEquals(resp.sequence, 42);
+  assertEquals(calls, 2);
+});
+
+/** A response whose body fails while it is read. */
+const brokenBody = (status: number) => () =>
+  new Response(
+    new ReadableStream({
+      pull(controller) {
+        controller.error(new Error("connection reset"));
+      },
+    }),
+    { status },
+  );
+
+Deno.test("a 404 whose body can't be read is still a 404, not a retried error", async () => {
+  const c = clock();
+  const r = fakeR2z2(c, brokenBody(404), json({ sequence: 1 }));
+  const cl = client(c, r.fetch);
+  const resp = await cl.entry(7);
+  assertEquals(resp.status, 404);
+  assertEquals(r.seen.length, 1);
+  await cl.sequence();
+  assert(r.seen[1].at - r.seen[0].at >= AFTER_404_MS);
+});
+
+Deno.test("a 429 whose body can't be read is still a block: no retry, a hold", async () => {
+  const c = clock();
+  const r = fakeR2z2(c, brokenBody(429));
+  const cl = client(c, r.fetch);
+  await assertRejects(() => cl.sequence(), R2z2HoldError);
+  assertEquals(r.seen.length, 1);
+  assertEquals(cl.hold?.kind, "block");
+});

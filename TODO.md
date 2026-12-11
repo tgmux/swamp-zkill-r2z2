@@ -10,7 +10,7 @@
 - Coordinate with other software behind the same IP (e.g. read an external
   hold), or a "stop at the stored head" mode that never requests past it and so
   causes no 404s, at the cost of up to 10 min latency.
-- A 4xx other than 403/404/420/429, or a 200 that is not JSON, fails every run
-  at the same sequence with no back-off (one request a run).
+- Back off on repeated failures at the same sequence (README: "No back-off for
+  repeated failures").
 - If zKillboard publishes its 404 / sequence.json thresholds, put them in the
   defaults and the README.
