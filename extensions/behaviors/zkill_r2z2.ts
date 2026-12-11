@@ -12,10 +12,13 @@
  * - `history` and `historyTotals` read the per-day history files (killmail id
  *   to hash for a UTC day, and kills per day).
  *
- * Every request follows zKillboard's rules: a descriptive User-Agent, at most
- * 10 requests/s, 6 s quiet after a 404 (kept across runs), and a hold of at
- * least an hour after a block (HTTP 403/420/429), recorded as an `r2z2-hold`
- * resource that every `zkill-r2z2` behavior in the repository honours.
+ * Every request follows zKillboard's rules: a descriptive User-Agent, request
+ * spacing (default 2/s), 6 s quiet after a 404 (kept across runs), and a hold
+ * of at least an hour after a block (HTTP 403/420/429), recorded as an
+ * `r2z2-hold` resource that every `zkill-r2z2` behavior in the repository
+ * honours. zKillboard's limits are per IP: this behavior coordinates only with
+ * other `zkill-r2z2` behaviors in the same repository, not with other software
+ * behind the same IP.
  *
  * @module
  */
@@ -27,6 +30,7 @@ import {
   MIN_INTERVAL_FLOOR_MS,
   R2z2Client,
   R2z2Error,
+  R2z2HoldError,
   type R2z2LogLevel,
 } from "./_lib/r2z2_client.ts";
 
@@ -42,15 +46,15 @@ export const GlobalArgsSchema = z.object({
   baseUrl: z.url({ protocol: /^https$/ }).default(DEFAULT_BASE_URL).describe(
     "R2Z2 base URL.",
   ),
-  minIntervalMs: z.number().int().min(MIN_INTERVAL_FLOOR_MS).default(200)
+  minIntervalMs: z.number().int().min(MIN_INTERVAL_FLOOR_MS).default(500)
     .describe(
-      "Minimum spacing between requests in milliseconds (floor 100 = 10/s; zKillboard allows 15/s per IP, shared by everything behind it).",
+      "Minimum spacing between requests of one run in milliseconds (default 500 = 2/s; floor 100 = 10/s). zKillboard allows 15/s per IP, shared by everything behind it.",
     ),
-  maxWaitSeconds: z.number().int().min(0).max(900).default(60).describe(
+  maxWaitSeconds: z.number().int().min(10).max(900).default(60).describe(
     "Longest pause a run waits out (e.g. the 6 s after a 404 left by an earlier run); a longer one fails the run.",
   ),
-  headMinIntervalSeconds: z.number().int().min(60).default(600).describe(
-    "Fetch sequence.json at most this often; a newer stored copy is reused. zKillboard blocks IPs for excessive sequence.json requests.",
+  headMinIntervalSeconds: z.number().int().min(300).default(600).describe(
+    "Request sequence.json at most this often (failed attempts included); a newer stored copy is reused. zKillboard blocks IPs for excessive sequence.json requests.",
   ),
 });
 
@@ -89,6 +93,9 @@ const Skip = z.object({
   to: z.number().int(),
   reason: z.string(),
   at: z.string(),
+  lastKillTimeBefore: z.string().nullable().default(null).describe(
+    "killmail_time of the last kill stored before the gap: the gap's kills are after it (use with the history files)",
+  ),
 });
 
 const CursorRecord = z.object({
@@ -100,17 +107,22 @@ const CursorRecord = z.object({
   lastUploadedAt: z.string().nullable().describe(
     "When zKillboard published the newest kill stored",
   ),
+  stuckSince: z.string().nullable().default(null).describe(
+    "Since when the cursor has returned 404 with no kill fetched; after 5 min follow checks whether it was skipped over",
+  ),
   skipped: z.array(Skip).describe(
     "Recent sequence ranges skipped (expired, never published, unusable, or over maxBacklog); fill them from the history files",
   ),
 });
+
+type Cursor = z.infer<typeof CursorRecord>;
 
 const KillsRecord = z.object({
   fromSequence: z.number().int().describe("First sequence this run asked for"),
   nextSequence: z.number().int().describe("Next sequence after this batch"),
   count: z.number().int(),
   caughtUp: z.boolean().describe(
-    "True when the run stopped at the head of the feed (HTTP 404), false when maxKills stopped it",
+    "True when the run stopped at the head of the feed (HTTP 404), false when maxKills or an error stopped it",
   ),
   fetchedAt: z.string(),
   kills: z.array(Entry),
@@ -125,6 +137,14 @@ const HeadRecord = z.object({
   source: z.enum(["zkill", "stored"]).describe(
     "zkill: fetched now; stored: a copy newer than headMinIntervalSeconds was reused",
   ),
+});
+
+type Head = z.infer<typeof HeadRecord>;
+
+const HeadAttemptRecord = z.object({
+  url: z.string(),
+  attemptedAt: z.string(),
+  error: z.string(),
 });
 
 const EntryRecord = z.object({
@@ -162,10 +182,11 @@ const HoldRecord = z.object({
   until: z.string().describe("Requests resume after this (ISO-8601)"),
   reason: z.string(),
   kind: z.enum(["quiet", "block"]).describe(
-    "quiet: the 6 s after a 404; block: zKillboard refused us (403/420/429)",
+    "quiet: the 6 s after a 404, or a long Retry-After; block: zKillboard refused us (403/420/429)",
   ),
   blocks: z.number().int().describe("Consecutive blocks, for doubling"),
   lastBlockUntil: z.string().nullable(),
+  host: z.string().describe("Host the hold applies to"),
   recordedAt: z.string(),
 });
 
@@ -180,9 +201,10 @@ const FollowArgs = z.object({
   maxBacklog: z.number().int().min(51).max(10_000).default(1000).describe(
     "If the cursor is further behind the head than this, skip ahead and record the gap: bulk catch-up belongs to the history files, not the live feed",
   ),
-  start: z.union([z.literal("head"), z.number().int().positive()]).default(
-    "head",
-  ).describe(
+  start: z.union([
+    z.string().regex(/^(head|[1-9]\d*)$/),
+    z.number().int().positive(),
+  ]).default("head").describe(
     "Where to start when no cursor is stored: 'head' (sequence.json) or a sequence id",
   ),
 });
@@ -193,7 +215,7 @@ const EntryArgs = z.object({
 
 const HistoryArgs = z.object({
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe(
-    "UTC day (YYYY-MM-DD); default yesterday",
+    "UTC day (YYYY-MM-DD), 2007-12-05 to today; default yesterday",
   ),
 });
 
@@ -235,16 +257,38 @@ type Injected = {
 /** Method result. */
 type MethodResult = { dataHandles: DataHandle[] };
 
+/** A client plus the shared-hold plumbing of one method run. */
+interface Run {
+  client: R2z2Client;
+  host: string;
+  /** Take on a hold another behavior recorded since the run started. */
+  refreshHold(): Promise<void>;
+  /** Record the client's pause if it is newer than the last one recorded; never throws. */
+  persistHold(): Promise<DataHandle | null>;
+}
+
 const TYPE = "@telecommuting/zkill-r2z2";
 const HOLD_INSTANCE = "r2z2-hold";
 const HEAD_INSTANCE = "head";
+const HEAD_ATTEMPT_INSTANCE = "head-attempt";
 const CURSOR_INSTANCE = "cursor";
 const KILLS_INSTANCE = "kills";
 const POINTER_EVERY = 51; // sequence.json moves every 51 kills
 const HISTORY_REUSE_MS = 3_600_000;
 const SKIPPED_KEPT = 50;
+const STUCK_AFTER_MS = 5 * 60_000; // cursor 404ing this long (no kills) → check head
+const BEHIND_AGE_MS = 15 * 60_000; // first kill older than this → check backlog
+const UNSTICK_PROBES = 5;
+const MAX_UNUSABLE = 3; // consecutive unusable entries → stop (fail closed)
+const AHEAD_MARGIN = 2_000; // cursor this far past the head → it was set wrong
+const REFRESH_HOLD_EVERY = 100; // requests between re-reads of the shared hold
+const FIRST_DAY = "2007-12-05"; // first day zKillboard has kills for
 
-/** This record and the same instance of every other `zkill-r2z2` behavior in the repo. */
+/**
+ * This record and the same instance of every other `zkill-r2z2` behavior in
+ * the repo. Fails closed: if other behaviors' records can't be read, the run
+ * fails rather than ignore a hold they recorded.
+ */
 async function acrossBehaviors(
   context: MethodContext,
   instance: string,
@@ -255,22 +299,21 @@ async function acrossBehaviors(
     if (own) out.push(own);
   }
   if (context.queryData) {
+    let records: unknown[];
     try {
-      const records = await context.queryData(
+      records = await context.queryData(
         `modelType == "${TYPE}" && name == "${instance}"`,
       );
-      for (const r of records) {
-        const a = (r as { attributes?: unknown }).attributes;
-        if (a && typeof a === "object") out.push(a as Record<string, unknown>);
-      }
     } catch (err) {
-      context.logger.warning(
-        "could not read {instance} of other zkill-r2z2 behaviors: {error}",
-        {
-          instance,
-          error: err instanceof Error ? err.message : String(err),
-        },
+      throw new Error(
+        `could not read ${instance} of other zkill-r2z2 behaviors, so a hold they recorded can't be honoured; not contacting zKillboard: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
       );
+    }
+    for (const r of records) {
+      const a = (r as { attributes?: unknown }).attributes;
+      if (a && typeof a === "object") out.push(a as Record<string, unknown>);
     }
   }
   return out;
@@ -283,79 +326,63 @@ function ms(value: unknown): number {
   return Number.isNaN(t) ? 0 : t;
 }
 
+/** Host of a URL. */
+function hostOf(url: string): string {
+  return new URL(url).host;
+}
+
 /**
- * The hold to honour: zKillboard's limits are per IP, so every behavior of this
- * type shares it. Takes the latest pause, and the latest block for doubling.
+ * The hold to honour for `host`: zKillboard's limits are per IP, so every
+ * behavior of this type shares it. Takes the latest pause, and the latest
+ * block for doubling. Records without a host predate the field and count.
  */
-async function storedHold(context: MethodContext): Promise<Hold | null> {
+async function storedHold(
+  context: MethodContext,
+  host: string,
+): Promise<Hold | null> {
   let hold: Hold | null = null;
   for (const rec of await acrossBehaviors(context, HOLD_INSTANCE)) {
+    if (typeof rec.host === "string" && rec.host !== host) continue;
     const until = ms(rec.until);
     if (until === 0) continue;
-    const lastBlockUntil = ms(rec.lastBlockUntil);
-    const blocks = typeof rec.blocks === "number" ? rec.blocks : 0;
+    const next: Hold = {
+      until,
+      reason: typeof rec.reason === "string" ? rec.reason : "unknown",
+      kind: rec.kind === "block" ? "block" : "quiet",
+      blocks: typeof rec.blocks === "number" ? rec.blocks : 0,
+      lastBlockUntil: ms(rec.lastBlockUntil),
+    };
     if (!hold) {
-      hold = {
-        until,
-        reason: typeof rec.reason === "string" ? rec.reason : "unknown",
-        kind: rec.kind === "block" ? "block" : "quiet",
-        blocks,
-        lastBlockUntil,
-      };
+      hold = next;
       continue;
     }
-    if (until > hold.until) {
-      hold.until = until;
-      hold.reason = typeof rec.reason === "string" ? rec.reason : "unknown";
-      hold.kind = rec.kind === "block" ? "block" : "quiet";
+    if (next.until > hold.until) {
+      hold.until = next.until;
+      hold.reason = next.reason;
+      hold.kind = next.kind;
     }
-    if (lastBlockUntil > hold.lastBlockUntil) {
-      hold.lastBlockUntil = lastBlockUntil;
-      hold.blocks = blocks;
+    if (next.lastBlockUntil > hold.lastBlockUntil) {
+      hold.lastBlockUntil = next.lastBlockUntil;
+      hold.blocks = next.blocks;
     }
   }
   return hold;
 }
 
-/** Store the client's pause when it is newer than the one the run started with. */
-async function recordHold(
-  context: MethodContext,
-  started: Hold | null,
-  hold: Hold | null,
-): Promise<DataHandle | null> {
-  if (!hold || hold.until <= (started?.until ?? 0)) return null;
-  const handle = await context.writeResource("hold", HOLD_INSTANCE, {
-    until: new Date(hold.until).toISOString(),
-    reason: hold.reason,
-    kind: hold.kind,
-    blocks: hold.blocks,
-    lastBlockUntil: hold.lastBlockUntil > 0
-      ? new Date(hold.lastBlockUntil).toISOString()
-      : null,
-    recordedAt: new Date().toISOString(),
-  });
-  if (hold.kind === "block") {
-    context.logger.warning(
-      "zKillboard blocked us; recorded {instance} until {until}: every zkill-r2z2 behavior waits until then",
-      { instance: HOLD_INSTANCE, until: new Date(hold.until).toISOString() },
-    );
-  }
-  return handle;
-}
-
 /**
  * Build a client for this run, honouring the shared hold, and record any new
  * pause (the quiet after a 404, or a block) when the method ends, whether it
- * succeeded or not.
+ * succeeded or not. The hold is recorded before anything else on failure.
  */
 async function withClient<T extends MethodResult>(
   context: MethodContext,
   injected: Injected,
-  fn: (client: R2z2Client) => Promise<T>,
+  fn: (run: Run) => Promise<T>,
 ): Promise<T> {
   const g = context.globalArgs;
   const method = context.methodName ?? "method";
-  const started = await storedHold(context);
+  const host = hostOf(g.baseUrl);
+  const started = await storedHold(context, host);
   const log = (
     level: R2z2LogLevel,
     message: string,
@@ -372,14 +399,58 @@ async function withClient<T extends MethodResult>(
     sleep: injected._sleep,
     log,
   });
+  let recordedUntil = started?.until ?? 0;
+  const run: Run = {
+    client,
+    host,
+    refreshHold: async () => client.adoptHold(await storedHold(context, host)),
+    persistHold: async () => {
+      const hold = client.hold;
+      if (!hold || hold.until <= recordedUntil) return null;
+      try {
+        const handle = await context.writeResource("hold", HOLD_INSTANCE, {
+          until: new Date(hold.until).toISOString(),
+          reason: hold.reason,
+          kind: hold.kind,
+          blocks: hold.blocks,
+          lastBlockUntil: hold.lastBlockUntil > 0
+            ? new Date(hold.lastBlockUntil).toISOString()
+            : null,
+          host,
+          recordedAt: new Date().toISOString(),
+        });
+        recordedUntil = hold.until;
+        if (hold.kind === "block") {
+          context.logger.warning(
+            "zKillboard blocked us; recorded {instance} until {until}: every zkill-r2z2 behavior waits until then",
+            {
+              instance: HOLD_INSTANCE,
+              until: new Date(hold.until).toISOString(),
+            },
+          );
+        }
+        return handle;
+      } catch (err) {
+        context.logger.warning(
+          "could NOT record the {kind} hold until {until}; other runs won't know about it: {error}",
+          {
+            kind: hold.kind,
+            until: new Date(hold.until).toISOString(),
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        return null;
+      }
+    },
+  };
   let result: T;
   try {
-    result = await fn(client);
+    result = await fn(run);
   } catch (err) {
-    await recordHold(context, started, client.hold);
+    await run.persistHold();
     throw err;
   }
-  const holdHandle = await recordHold(context, started, client.hold);
+  const holdHandle = await run.persistHold();
   if (holdHandle) result.dataHandles.push(holdHandle);
   context.logger.info(
     "R2Z2 {method}: {requests} request(s), {notFound} of them 404",
@@ -392,44 +463,109 @@ async function withClient<T extends MethodResult>(
   return result;
 }
 
-/**
- * The feed head: a stored copy (from any behavior of this type) newer than
- * `headMinIntervalSeconds`, else `sequence.json`.
- */
-async function getHead(
-  client: R2z2Client,
+/** The newest stored head for this host (any behavior, any age), or null. */
+async function storedHead(
   context: MethodContext,
-): Promise<{ head: z.infer<typeof HeadRecord>; handle: DataHandle | null }> {
-  const minAge = context.globalArgs.headMinIntervalSeconds * 1000;
-  let best: z.infer<typeof HeadRecord> | null = null;
+  baseUrl: string,
+): Promise<Head | null> {
+  let best: Head | null = null;
   for (const rec of await acrossBehaviors(context, HEAD_INSTANCE)) {
     const parsed = HeadRecord.safeParse(rec);
-    if (!parsed.success) continue;
+    if (!parsed.success || !parsed.data.url.startsWith(baseUrl)) continue;
     if (!best || ms(parsed.data.fetchedAt) > ms(best.fetchedAt)) {
       best = parsed.data;
     }
   }
-  if (best && Date.now() - ms(best.fetchedAt) < minAge) {
+  return best;
+}
+
+/**
+ * The feed head: a stored copy (from any behavior of this type) newer than
+ * `headMinIntervalSeconds`, else `sequence.json`. A failed request is recorded
+ * too, and not repeated within the interval.
+ */
+async function getHead(
+  run: Run,
+  context: MethodContext,
+): Promise<{ head: Head; handle: DataHandle | null }> {
+  const g = context.globalArgs;
+  const minAge = g.headMinIntervalSeconds * 1000;
+  const now = Date.now();
+  const best = await storedHead(context, g.baseUrl);
+  if (best && now - ms(best.fetchedAt) < minAge) {
     return { head: { ...best, source: "stored" }, handle: null };
   }
-  const { sequence, url } = await client.sequence();
+  let attempt: z.infer<typeof HeadAttemptRecord> | null = null;
+  for (const rec of await acrossBehaviors(context, HEAD_ATTEMPT_INSTANCE)) {
+    const parsed = HeadAttemptRecord.safeParse(rec);
+    if (!parsed.success || !parsed.data.url.startsWith(g.baseUrl)) continue;
+    if (!attempt || ms(parsed.data.attemptedAt) > ms(attempt.attemptedAt)) {
+      attempt = parsed.data;
+    }
+  }
+  if (
+    attempt && now - ms(attempt.attemptedAt) < minAge &&
+    (!best || ms(attempt.attemptedAt) > ms(best.fetchedAt))
+  ) {
+    throw new R2z2Error(
+      `sequence.json failed at ${attempt.attemptedAt} (${attempt.error}); not retried before ${
+        new Date(ms(attempt.attemptedAt) + minAge).toISOString()
+      }`,
+      0,
+      attempt.url,
+      "",
+    );
+  }
+  let fetched: { sequence: number; url: string };
+  try {
+    fetched = await run.client.sequence();
+  } catch (err) {
+    if (!(err instanceof R2z2HoldError)) {
+      try {
+        await context.writeResource("headAttempt", HEAD_ATTEMPT_INSTANCE, {
+          url: `${run.client.baseUrl}/ephemeral/sequence.json`,
+          attemptedAt: new Date().toISOString(),
+          error: (err instanceof Error ? err.message : String(err)).slice(
+            0,
+            300,
+          ),
+        });
+      } catch {
+        // the original error matters more
+      }
+    }
+    throw err;
+  }
   const fresh = {
-    sequence,
-    url,
+    sequence: fetched.sequence,
+    url: fetched.url,
     fetchedAt: new Date().toISOString(),
     source: "zkill" as const,
   };
   const handle = await context.writeResource("head", HEAD_INSTANCE, fresh);
-  context.logger.info("feed head {sequence} (sequence.json)", { sequence });
+  context.logger.info("feed head {sequence} (sequence.json)", {
+    sequence: fresh.sequence,
+  });
   return { head: fresh, handle };
 }
 
-/** `YYYY-MM-DD` → `YYYYMMDD`; default yesterday (UTC). */
-function historyDay(day: string | undefined): { iso: string; key: string } {
-  const iso = day ??
-    new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-  if (Number.isNaN(Date.parse(`${iso}T00:00:00Z`))) {
+/**
+ * A UTC day between zKillboard's first day and today, as `YYYY-MM-DD` and
+ * `YYYYMMDD`; default yesterday.
+ */
+export function historyDay(
+  day: string | undefined,
+  now = Date.now(),
+): { iso: string; key: string } {
+  const iso = day ?? new Date(now - 86_400_000).toISOString().slice(0, 10);
+  const t = Date.parse(`${iso}T00:00:00Z`);
+  if (Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== iso) {
     throw new Error(`invalid day ${iso}`);
+  }
+  const today = new Date(now).toISOString().slice(0, 10);
+  if (iso > today) throw new Error(`day ${iso} is in the future (UTC)`);
+  if (iso < FIRST_DAY) {
+    throw new Error(`day ${iso} is before zKillboard's first day ${FIRST_DAY}`);
   }
   return { iso, key: iso.replaceAll("-", "") };
 }
@@ -463,7 +599,7 @@ export const behavior = {
   resources: {
     kills: {
       description:
-        "The kills one follow run fetched, as R2Z2 entries (ESI killmail plus zKillboard metadata); each run is a new version",
+        "The kills one follow run fetched, as R2Z2 entries (ESI killmail plus zKillboard metadata); each run that fetched any is a new version",
       schema: KillsRecord,
       lifetime: "infinite" as const,
       garbageCollection: 100,
@@ -476,6 +612,12 @@ export const behavior = {
     head: {
       description: "The feed's head pointer (GET /ephemeral/sequence.json)",
       schema: HeadRecord,
+      ...keep,
+    },
+    headAttempt: {
+      description:
+        "The last failed sequence.json request, so it is not repeated within headMinIntervalSeconds",
+      schema: HeadAttemptRecord,
       ...keep,
     },
     entry: {
@@ -505,13 +647,13 @@ export const behavior = {
     follow: {
       description:
         "Fetch new kills from the live feed, from the stored cursor up to the head or maxKills (stored as kills; cursor in cursor)",
-      kind: "read" as const,
+      kind: "action" as const,
       arguments: FollowArgs,
       execute: (
         args: z.infer<typeof FollowArgs> & Injected,
         context: MethodContext,
       ): Promise<MethodResult> =>
-        withClient(context, args, (client) => follow(client, context, args)),
+        withClient(context, args, (run) => follow(run, context, args)),
     },
 
     head: {
@@ -523,11 +665,11 @@ export const behavior = {
         args: Injected,
         context: MethodContext,
       ): Promise<MethodResult> =>
-        withClient(context, args, async (client) => {
-          const { head, handle } = await getHead(client, context);
+        withClient(context, args, async (run) => {
+          const { head, handle } = await getHead(run, context);
           if (handle) return { dataHandles: [handle] };
           context.logger.info(
-            "feed head {sequence} (stored copy from {fetchedAt}; sequence.json is fetched at most every {interval} s)",
+            "feed head {sequence} (stored copy from {fetchedAt}; sequence.json is requested at most every {interval} s)",
             {
               sequence: head.sequence,
               fetchedAt: head.fetchedAt,
@@ -551,7 +693,7 @@ export const behavior = {
         args: z.infer<typeof EntryArgs> & Injected,
         context: MethodContext,
       ): Promise<MethodResult> =>
-        withClient(context, args, async (client) => {
+        withClient(context, args, async (run) => {
           const instance = `entry-${args.sequence}`;
           const stored = await recent(
             context,
@@ -569,7 +711,7 @@ export const behavior = {
               ],
             };
           }
-          const resp = await client.entry<unknown>(args.sequence);
+          const resp = await run.client.entry<unknown>(args.sequence);
           if (resp.status === 404) {
             throw new R2z2Error(
               `sequence ${args.sequence} is not published yet or has expired (files last at least 24 h)`,
@@ -602,9 +744,15 @@ export const behavior = {
       execute: (
         args: z.infer<typeof HistoryArgs> & Injected,
         context: MethodContext,
-      ): Promise<MethodResult> =>
-        withClient(context, args, async (client) => {
-          const day = historyDay(args.day);
+      ): Promise<MethodResult> => {
+        // Validate before contacting anything.
+        let day: { iso: string; key: string };
+        try {
+          day = historyDay(args.day);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        return withClient(context, args, async (run) => {
           const instance = `history-${day.key}`;
           const stored = await recent(
             context,
@@ -622,7 +770,7 @@ export const behavior = {
               ],
             };
           }
-          const resp = await client.historyDay<unknown>(day.key);
+          const resp = await run.client.historyDay<unknown>(day.key);
           if (resp.status === 404) {
             throw new R2z2Error(
               `no history file for ${day.iso} yet`,
@@ -650,7 +798,8 @@ export const behavior = {
             source: "zkill",
           });
           return { dataHandles: [handle] };
-        }),
+        });
+      },
     },
 
     historyTotals: {
@@ -662,7 +811,7 @@ export const behavior = {
         args: Injected,
         context: MethodContext,
       ): Promise<MethodResult> =>
-        withClient(context, args, async (client) => {
+        withClient(context, args, async (run) => {
           const instance = "history-totals";
           const stored = await recent(
             context,
@@ -680,7 +829,7 @@ export const behavior = {
               ],
             };
           }
-          const resp = await client.historyTotals<unknown>();
+          const resp = await run.client.historyTotals<unknown>();
           const days = z.record(z.string().regex(/^\d{8}$/), z.number())
             .safeParse(resp.data);
           if (resp.status === 404 || !days.success) {
@@ -735,43 +884,65 @@ function parseEntry(
   return { ok: true, value: parsed.data };
 }
 
+/** The stored cursor; null when none. Throws if one is stored but unreadable. */
+async function readCursor(context: MethodContext): Promise<Cursor | null> {
+  const raw = context.readResource
+    ? await context.readResource(CURSOR_INSTANCE)
+    : null;
+  if (raw === null || raw === undefined) return null;
+  const parsed = CursorRecord.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(
+      `the stored cursor does not parse, so follow won't guess where to continue (that would lose its place without a trace). Fix or delete the cursor data. ${
+        parsed.error.message.slice(0, 300)
+      }`,
+    );
+  }
+  return { ...parsed.data, skipped: [...parsed.data.skipped] };
+}
+
 async function follow(
-  client: R2z2Client,
+  run: Run,
   context: MethodContext,
   args: z.infer<typeof FollowArgs>,
 ): Promise<MethodResult> {
+  const client = run.client;
   const maxKills = args.maxKills ?? 200;
   const maxBacklog = args.maxBacklog ?? 1000;
-  const start = args.start ?? "head";
-  const stored = CursorRecord.safeParse(
-    context.readResource ? await context.readResource(CURSOR_INSTANCE) : null,
-  );
-  const cursor: z.infer<typeof CursorRecord> = stored.success
-    ? { ...stored.data, skipped: [...stored.data.skipped] }
-    : {
-      next: 0,
-      updatedAt: "",
-      lastKillTime: null,
-      lastUploadedAt: null,
-      skipped: [],
-    };
+  const start = String(args.start ?? "head");
 
-  let moved = false; // cursor changed this run
+  const stored = await readCursor(context);
+  const cursor: Cursor = stored ?? {
+    next: 0,
+    updatedAt: "",
+    lastKillTime: null,
+    lastUploadedAt: null,
+    stuckSince: null,
+    skipped: [],
+  };
+  const original = JSON.stringify({ ...cursor, updatedAt: "" });
+
   const skip = (to: number, reason: string) => {
     if (to <= cursor.next) return;
-    moved = true;
-    const gap = {
-      from: cursor.next,
-      to: to - 1,
-      reason,
-      at: new Date().toISOString(),
-    };
-    cursor.skipped = [...cursor.skipped, gap].slice(-SKIPPED_KEPT);
+    const from = cursor.next;
+    const last = cursor.skipped.at(-1);
+    if (last && last.to === from - 1 && last.reason === reason) {
+      last.to = to - 1; // merge adjacent gaps of the same kind
+    } else {
+      cursor.skipped = [...cursor.skipped, {
+        from,
+        to: to - 1,
+        reason,
+        at: new Date().toISOString(),
+        lastKillTimeBefore: cursor.lastKillTime,
+      }].slice(-SKIPPED_KEPT);
+    }
     context.logger.warning(
       "SKIPPED sequences {from}..{to} ({reason}); fill them from the history files",
-      gap,
+      { from, to: to - 1, reason },
     );
     cursor.next = to;
+    cursor.stuckSince = null;
   };
 
   const kills: R2z2Entry[] = [];
@@ -779,74 +950,115 @@ async function follow(
   let firstSequence = 0;
 
   const save = async (): Promise<DataHandle[]> => {
+    const handles: DataHandle[] = [];
     const now = new Date().toISOString();
     const last = kills.at(-1);
     if (last) {
       cursor.lastKillTime = last.esi.killmail_time;
-      cursor.lastUploadedAt = typeof last.uploaded_at === "number"
-        ? new Date(last.uploaded_at * 1000).toISOString()
-        : cursor.lastUploadedAt;
+      if (typeof last.uploaded_at === "number") {
+        cursor.lastUploadedAt = new Date(last.uploaded_at * 1000)
+          .toISOString();
+      }
+      handles.push(
+        await context.writeResource("kills", KILLS_INSTANCE, {
+          fromSequence: firstSequence,
+          nextSequence: cursor.next,
+          count: kills.length,
+          caughtUp,
+          fetchedAt: now,
+          kills,
+        }),
+      );
     }
-    cursor.updatedAt = now;
-    const handles = [
-      await context.writeResource("kills", KILLS_INSTANCE, {
-        fromSequence: firstSequence,
-        nextSequence: cursor.next,
-        count: kills.length,
-        caughtUp,
-        fetchedAt: now,
-        kills,
-      }),
-      await context.writeResource("cursor", CURSOR_INSTANCE, cursor),
-    ];
+    if (
+      cursor.next > 0 &&
+      JSON.stringify({ ...cursor, updatedAt: "" }) !== original
+    ) {
+      cursor.updatedAt = now;
+      handles.push(
+        await context.writeResource("cursor", CURSOR_INSTANCE, cursor),
+      );
+    }
     return handles;
   };
 
   try {
-    // Where to start, and never use the live feed for bulk catch-up.
-    const { head } = await getHead(client, context);
     if (cursor.next === 0) {
-      cursor.next = start === "head" ? head.sequence : start;
+      cursor.next = start === "head"
+        ? (await getHead(run, context)).head.sequence
+        : Number(start);
       context.logger.info("no cursor stored; starting at {sequence}", {
         sequence: cursor.next,
       });
-    }
-    if (head.sequence - cursor.next > maxBacklog) {
-      skip(
-        head.sequence - maxBacklog,
-        `${
-          head.sequence - cursor.next
-        } behind head ${head.sequence}, over maxBacklog ${maxBacklog}`,
-      );
+    } else {
+      // Never use the live feed for bulk catch-up. A stored head of any age
+      // is a lower bound for the real one, so this needs no request.
+      const known = await storedHead(context, context.globalArgs.baseUrl);
+      if (known && known.sequence - cursor.next > maxBacklog) {
+        skip(
+          known.sequence - maxBacklog,
+          `over maxBacklog ${maxBacklog} behind head ${known.sequence}`,
+        );
+      }
     }
     firstSequence = cursor.next;
 
-    let headChecked = false;
+    let unusable: string[] = []; // errors of consecutive unusable entries
+    let behindChecked = false;
+    let stuckChecked = false;
     while (kills.length < maxKills) {
-      const resp = await client.entry<unknown>(cursor.next);
+      if (
+        client.requestCount > 0 &&
+        client.requestCount % REFRESH_HOLD_EVERY === 0
+      ) {
+        await run.refreshHold();
+      }
+      const seq = cursor.next + unusable.length;
+      const resp = await client.entry<unknown>(seq);
       if (resp.status === 404) {
-        if (!headChecked) {
-          headChecked = true;
-          if (await unstick(client, context, cursor.next, maxBacklog, skip)) {
-            continue;
-          }
+        if (kills.length > 0 || unusable.length > 0 || stuckChecked) {
+          if (kills.length > 0) cursor.stuckSince = null;
+          caughtUp = true;
+          break;
         }
+        stuckChecked = true;
+        if (await whenStuck(run, context, cursor, maxBacklog, skip)) continue;
         caughtUp = true;
         break;
       }
-      const entry = parseEntry(resp.data, cursor.next);
+      const entry = parseEntry(resp.data, seq);
       if (!entry.ok) {
-        skip(cursor.next + 1, `unusable entry: ${entry.error}`);
+        unusable.push(entry.error);
+        if (unusable.length >= MAX_UNUSABLE) {
+          throw new Error(
+            `${unusable.length} consecutive unusable entries from sequence ${cursor.next} (first: ${
+              unusable[0]
+            }); stopped without skipping them. The feed format may have changed; the files last at least 24 h.`,
+          );
+        }
         continue;
       }
+      if (unusable.length > 0) {
+        skip(seq, `unusable entry: ${unusable[0]}`);
+        unusable = [];
+      }
       kills.push(entry.value);
-      cursor.next++;
-      moved = true;
+      cursor.next = seq + 1;
+      cursor.stuckSince = null;
+      if (!behindChecked) {
+        behindChecked = true;
+        await checkBehind(run, context, cursor, entry.value, maxBacklog, skip);
+      }
     }
   } catch (err) {
-    // Keep what was fetched before a block or failure, then fail the run.
-    if (moved) {
+    // Record the hold first, then keep what was fetched, then fail the run.
+    await run.persistHold();
+    try {
       await save();
+    } catch (saveErr) {
+      context.logger.warning("could not store the partial batch: {error}", {
+        error: saveErr instanceof Error ? saveErr.message : String(saveErr),
+      });
     }
     throw err;
   }
@@ -857,65 +1069,114 @@ async function follow(
       { maxKills },
     );
   }
-  context.logger.info(
-    "{count} kill(s), next sequence {next}{state}",
-    {
-      count: kills.length,
-      next: cursor.next,
-      state: caughtUp ? ", caught up" : "",
-    },
-  );
+  context.logger.info("{count} kill(s); next sequence {next}", {
+    count: kills.length,
+    next: cursor.next,
+  });
+  if (caughtUp) context.logger.info("caught up with the feed", {});
   return { dataHandles: await save() };
 }
 
 /**
- * After a 404 at the cursor: if the head is well past it, the cursor's file was
- * never published or has expired. Find the first sequence after it that exists
- * (a few probes, then a binary search; each 404 costs 6 s) and skip to it.
- * Reports whether the cursor moved. Uses a stored head when it is recent, so
- * this costs no sequence.json request most of the time.
+ * After the first kill of a run: if it was published long ago, the cursor may
+ * be far behind; check the head (stored when recent) and skip over a backlog.
  */
-async function unstick(
-  client: R2z2Client,
+async function checkBehind(
+  run: Run,
   context: MethodContext,
-  next: number,
+  cursor: Cursor,
+  first: R2z2Entry,
+  maxBacklog: number,
+  skip: (to: number, reason: string) => void,
+): Promise<void> {
+  if (
+    typeof first.uploaded_at !== "number" ||
+    Date.now() - first.uploaded_at * 1000 < BEHIND_AGE_MS
+  ) return;
+  let head: number;
+  try {
+    head = (await getHead(run, context)).head.sequence;
+  } catch (err) {
+    if (err instanceof R2z2HoldError) throw err;
+    context.logger.warning(
+      "could not check how far behind the cursor is: {error}",
+      {
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return;
+  }
+  if (head - cursor.next > maxBacklog) {
+    skip(
+      head - maxBacklog,
+      `over maxBacklog ${maxBacklog} behind head ${head}`,
+    );
+  }
+}
+
+/**
+ * After a 404 at the cursor with no kill fetched in this run. The first time,
+ * only note when it started. If it has gone on for 5 min and the head is well
+ * past the cursor, the cursor's file was never published or has expired:
+ * skip over a backlog, or to the next published sequence (a few probes), or
+ * past the probed run of missing ones. Only ids that returned 404 are skipped.
+ * Reports whether the cursor moved.
+ */
+async function whenStuck(
+  run: Run,
+  context: MethodContext,
+  cursor: Cursor,
   maxBacklog: number,
   skip: (to: number, reason: string) => void,
 ): Promise<boolean> {
-  const head = (await getHead(client, context)).head.sequence;
-  if (head <= next + 2 * POINTER_EVERY) return false; // normal: at the head
+  const now = Date.now();
+  if (!cursor.stuckSince) {
+    cursor.stuckSince = new Date(now).toISOString();
+    return false;
+  }
+  if (now - ms(cursor.stuckSince) < STUCK_AFTER_MS) return false;
+
+  let head: number;
+  try {
+    head = (await getHead(run, context)).head.sequence;
+  } catch (err) {
+    if (err instanceof R2z2HoldError) throw err;
+    context.logger.warning("could not read the feed head: {error}", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
+  const next = cursor.next;
+  if (next > head + AHEAD_MARGIN) {
+    throw new Error(
+      `the cursor (${next}) is ${
+        next - head
+      } past the feed head (${head}); it was probably started at a wrong sequence. Delete the cursor data and run follow again.`,
+    );
+  }
+  if (head <= next + 2 * POINTER_EVERY) return false; // a quiet feed
+
   context.logger.warning(
-    "sequence {next} is missing but the head is {head}; looking for the next published one (each 404 waits {quietMs} ms)",
-    { next, head, quietMs: AFTER_404_MS },
+    "sequence {next} has returned 404 since {since} while the head is {head}; looking for the next published one (each 404 waits {quietMs} ms)",
+    { next, since: cursor.stuckSince, head, quietMs: AFTER_404_MS },
   );
+  await run.refreshHold();
   if (head - next > maxBacklog) {
-    skip(head - maxBacklog, `cursor missing and over maxBacklog behind head`);
+    skip(
+      head - maxBacklog,
+      `cursor missing and over maxBacklog behind head ${head}`,
+    );
     return true;
   }
-  const exists = async (s: number) =>
-    (await client.entry<unknown>(s)).status === 200;
-  for (let s = next + 1; s <= next + 5; s++) {
-    if (await exists(s)) {
+  for (let s = next + 1; s <= next + UNSTICK_PROBES; s++) {
+    if ((await run.client.entry<unknown>(s)).status === 200) {
       skip(s, "sequence id(s) never published");
       return true;
     }
   }
-  if (!await exists(head)) {
-    context.logger.warning(
-      "sequence.json says {head} but that file is missing",
-      {
-        head,
-      },
-    );
-    return false;
-  }
-  let lo = next + 5; // missing
-  let hi = head; // present
-  while (hi - lo > 1) {
-    const mid = lo + Math.floor((hi - lo) / 2);
-    if (await exists(mid)) hi = mid;
-    else lo = mid;
-  }
-  skip(hi, "run of missing sequence ids");
+  skip(
+    next + UNSTICK_PROBES + 1,
+    "sequence id(s) never published",
+  );
   return true;
 }

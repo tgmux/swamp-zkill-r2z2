@@ -7,7 +7,7 @@ tags: {}
 globalArguments:
   userAgent: 'swamp-zkill-r2z2/2026.12.11.1 (+https://github.com/tgmux)'
   baseUrl: 'https://r2z2.zkillboard.com'
-  minIntervalMs: 200
+  minIntervalMs: 500
   maxWaitSeconds: 60
   headMinIntervalSeconds: 600
 methods: {}

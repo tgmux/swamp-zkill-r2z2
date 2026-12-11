@@ -13,6 +13,7 @@ import {
   R2z2Client,
   R2z2Error,
   R2z2HoldError,
+  retryAfterSeconds,
 } from "./r2z2_client.ts";
 
 /** A fake clock: sleeping advances it instantly. */
@@ -235,4 +236,97 @@ Deno.test("paths are checked", () => {
   const cl = client(c, fakeR2z2(c).fetch);
   assertThrows(() => cl.entry(-1));
   assertThrows(() => cl.historyDay("2026-12-10"));
+});
+
+Deno.test("the 404 quiet period counts from the response's arrival", async () => {
+  const c = clock();
+  const seen: number[] = [];
+  let n = 0;
+  const slow404 = ((_: RequestInfo | URL) => {
+    seen.push(c.now());
+    n++;
+    if (n === 1) {
+      c.advance(3000); // the 404 takes 3 s to arrive
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    }
+    return Promise.resolve(new Response("{}", { status: 200 }));
+  }) as typeof fetch;
+  const cl = client(c, slow404);
+  await cl.entry(1);
+  await cl.entry(1);
+  assert(seen[1] - (seen[0] + 3000) >= AFTER_404_MS);
+});
+
+Deno.test("the first request of a run is spaced too", async () => {
+  const c = clock();
+  const start = c.now();
+  const r = fakeR2z2(c, json({}));
+  await client(c, r.fetch, { minIntervalMs: 500 }).entry(1);
+  assert(r.seen[0].at - start >= 500);
+});
+
+Deno.test("Retry-After as an HTTP date sets the block length", async () => {
+  const c = clock();
+  const sixHours = new Date(c.now() + 6 * 3_600_000).toUTCString();
+  const r = fakeR2z2(c, json({}, 429, { "Retry-After": sixHours }));
+  const err = await assertRejects(
+    () => client(c, r.fetch).entry(1),
+    R2z2HoldError,
+  );
+  assert(err.hold.until - c.now() >= 6 * 3_600_000 - 1000);
+  assertEquals(
+    retryAfterSeconds(new Headers({ "Retry-After": "120" }), 0),
+    120,
+  );
+  assertEquals(
+    retryAfterSeconds(new Headers({ "Retry-After": "soon" }), 0),
+    null,
+  );
+});
+
+Deno.test("a 5xx with a long Retry-After becomes a hold, not a retry", async () => {
+  const c = clock();
+  const r = fakeR2z2(c, json({}, 503, { "Retry-After": "3600" }));
+  const err = await assertRejects(
+    () => client(c, r.fetch).entry(1),
+    R2z2HoldError,
+  );
+  assertEquals(err.hold.kind, "quiet");
+  assert(err.hold.until - c.now() >= 3_599_000);
+  assertEquals(r.seen.length, 1);
+});
+
+Deno.test("a 5xx with a short Retry-After waits that long before retrying", async () => {
+  const c = clock();
+  const r = fakeR2z2(c, json({}, 503, { "Retry-After": "20" }), json({}));
+  await client(c, r.fetch).entry(1);
+  assert(r.seen[1].at - r.seen[0].at >= 20_000);
+});
+
+Deno.test("adoptHold takes a later hold and keeps the block count", () => {
+  const c = clock();
+  const cl = client(c, fakeR2z2(c).fetch);
+  cl.adoptHold({
+    until: c.now() + 10_000,
+    reason: "quiet",
+    kind: "quiet",
+    blocks: 0,
+    lastBlockUntil: 0,
+  });
+  cl.adoptHold({
+    until: c.now() + 3_600_000,
+    reason: "other behavior blocked",
+    kind: "block",
+    blocks: 2,
+    lastBlockUntil: c.now() + 3_600_000,
+  });
+  cl.adoptHold({
+    until: c.now() + 5_000,
+    reason: "older",
+    kind: "quiet",
+    blocks: 0,
+    lastBlockUntil: 0,
+  });
+  assertEquals(cl.hold?.kind, "block");
+  assertEquals(cl.hold?.blocks, 2);
 });

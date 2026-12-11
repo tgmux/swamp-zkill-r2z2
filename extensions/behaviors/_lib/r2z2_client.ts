@@ -6,16 +6,21 @@
  * enforce:
  *
  * - every request carries a descriptive `User-Agent` (a blank one is blocked);
- * - requests are spaced by a minimum interval, never below 100 ms (10/s; the
- *   documented limit is 15/s per IP, shared by everything behind that IP);
- * - after a 404 nothing is sent to the host for at least 6 s;
+ * - requests are spaced by a minimum interval (default 500 ms, never below
+ *   100 ms = 10/s; the documented limit is 15/s per IP, shared by everything
+ *   behind that IP), the first request of a client included;
+ * - after a 404 nothing is sent to the host for at least 6 s, counted from
+ *   the response's arrival;
  * - HTTP 403, 420 and 429 mean the IP is blocked. zKillboard answers a block
  *   with 429 `{"error": "temporarily_blocked", ...}` and `Retry-After: 0` for
  *   "excessive 404 responses or sequence.json requests", and asks for an hour's
  *   pause (seen 2026-12-11). The client sends nothing more and raises
- *   {@link R2z2HoldError} for at least an hour (`Retry-After` if longer),
+ *   {@link R2z2HoldError} for at least an hour (`Retry-After`, in seconds or as
+ *   an HTTP date, if longer),
  *   doubling on repeated blocks up to 24 h. It never retries into a block;
- * - 5xx responses and network errors are retried a few times with backoff.
+ * - 5xx responses and network errors are retried a few times with backoff; a
+ *   5xx's `Retry-After` is honoured, and one longer than the caller will wait
+ *   becomes a hold.
  *
  * @module
  */
@@ -28,6 +33,9 @@ export const MIN_INTERVAL_FLOOR_MS = 100;
 
 /** Quiet period after a 404 (zKillboard: "wait at least six seconds"). */
 export const AFTER_404_MS = 6_000;
+
+/** Margin added to the 404 quiet period, counted from the response's arrival. */
+export const QUIET_MARGIN_MS = 250;
 
 /** Shortest hold after a block (403, 420, 429). */
 export const MIN_BLOCK_MS = 3_600_000;
@@ -68,7 +76,7 @@ export interface R2z2ClientOptions {
   userAgent: string;
   /** Base URL. Defaults to {@link DEFAULT_BASE_URL}. */
   baseUrl?: string;
-  /** Minimum spacing between requests in ms; clamped to {@link MIN_INTERVAL_FLOOR_MS}. Default 200. */
+  /** Minimum spacing between requests in ms; clamped to {@link MIN_INTERVAL_FLOOR_MS}. Default 500. */
   minIntervalMs?: number;
   /** Longest pause the client sleeps through before giving up with {@link R2z2HoldError}. Default 60 s. */
   maxWaitSeconds?: number;
@@ -158,12 +166,21 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** Parse `Retry-After` in its seconds form; null when absent or malformed. */
-function retryAfterSeconds(headers: Headers): number | null {
+/**
+ * Parse `Retry-After` in seconds, from either form (delay-seconds or an HTTP
+ * date); null when absent or malformed.
+ */
+export function retryAfterSeconds(
+  headers: Headers,
+  now: number,
+): number | null {
   const raw = headers.get("Retry-After");
   if (raw === null || raw.trim() === "") return null;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+  if (Number.isFinite(n)) return n >= 0 ? Math.trunc(n) : null;
+  const t = Date.parse(raw);
+  if (Number.isNaN(t)) return null;
+  return Math.max(0, Math.ceil((t - now) / 1000));
 }
 
 /** Parse an HTTP date header into ISO-8601; null when absent or malformed. */
@@ -215,7 +232,7 @@ export class R2z2Client {
   readonly #fetch: typeof fetch;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #now: () => number;
-  #lastRequestAt = Number.NEGATIVE_INFINITY;
+  #lastRequestAt: number;
   #hold: Hold | null;
   #requests = 0;
   #notFound = 0;
@@ -230,7 +247,7 @@ export class R2z2Client {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.#userAgent = options.userAgent.trim();
     this.#minIntervalMs = Math.max(
-      options.minIntervalMs ?? 200,
+      options.minIntervalMs ?? 500,
       MIN_INTERVAL_FLOOR_MS,
     );
     this.#maxWaitMs = (options.maxWaitSeconds ?? 60) * 1000;
@@ -241,11 +258,35 @@ export class R2z2Client {
     this.#sleep = options.sleep ?? defaultSleep;
     this.#now = options.now ?? Date.now;
     this.#hold = options.hold ?? null;
+    // An earlier run may have sent a request just now: space the first one too.
+    this.#lastRequestAt = this.#now();
   }
 
   /** The current pause, including an expired one (it carries the block count). */
   get hold(): Hold | null {
     return this.#hold;
+  }
+
+  /**
+   * Take on a pause recorded elsewhere (another behavior, during a long run) if
+   * it ends later than the current one; keeps the higher block count.
+   */
+  adoptHold(other: Hold | null): void {
+    if (!other) return;
+    const h = this.#hold;
+    if (!h) {
+      this.#hold = { ...other };
+      return;
+    }
+    const later = other.until > h.until ? other : h;
+    const blockSrc = other.lastBlockUntil > h.lastBlockUntil ? other : h;
+    this.#hold = {
+      until: later.until,
+      reason: later.reason,
+      kind: later.kind,
+      blocks: blockSrc.blocks,
+      lastBlockUntil: blockSrc.lastBlockUntil,
+    };
   }
 
   /** Requests sent so far, retries included. */
@@ -353,8 +394,9 @@ export class R2z2Client {
       const text = await resp.text();
       if (resp.status === 404) {
         this.#notFound++;
+        // Counted from the response's arrival, so a slow 404 still gets 6 s.
         this.#quiet(
-          this.#lastRequestAt + AFTER_404_MS,
+          this.#now() + AFTER_404_MS + QUIET_MARGIN_MS,
           `6 s quiet after HTTP 404 from ${path} (zKillboard rule)`,
         );
         this.#log("debug", "R2Z2 GET {path}: HTTP 404", { path });
@@ -366,7 +408,7 @@ export class R2z2Client {
         };
       }
 
-      const retryAfter = retryAfterSeconds(resp.headers);
+      const retryAfter = retryAfterSeconds(resp.headers, this.#now());
       if (resp.status === 403 || resp.status === 420 || resp.status === 429) {
         const now = this.#now();
         const { blocks, ms } = nextBlock(this.#hold, now, retryAfter);
@@ -400,6 +442,20 @@ export class R2z2Client {
         status: resp.status,
         body: short(text),
       });
+      if (resp.status >= 500 && retryAfter !== null && retryAfter > 0) {
+        // The server named a wait: honour it, and keep it for later runs if it
+        // is longer than this run will wait.
+        const waitMs = retryAfter * 1000;
+        if (waitMs > this.#maxWaitMs || attempt >= this.#maxRetries) {
+          this.#quiet(
+            this.#now() + waitMs,
+            `HTTP ${resp.status} from GET ${path} with Retry-After ${retryAfter} s`,
+          );
+          throw new R2z2HoldError(this.#hold!);
+        }
+        await this.#sleep(Math.max(waitMs, 2000 * 2 ** attempt), this.#signal);
+        continue;
+      }
       if (resp.status >= 500 && attempt < this.#maxRetries) {
         await this.#sleep(2000 * 2 ** attempt, this.#signal);
         continue;

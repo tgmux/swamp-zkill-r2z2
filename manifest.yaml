@@ -2,7 +2,7 @@ manifestVersion: 1
 name: "@telecommuting/zkill-r2z2"
 version: "2026.12.11.1"
 license: MIT
-description: "Follow zKillboard's R2Z2 live killmail feed and read its per-day history files into swamp data, keeping to zKillboard's rate limits: 10 requests/s at most, 6 s after a 404, sequence.json at most every 10 min, and a shared one-hour hold after a block."
+description: "Follow zKillboard's R2Z2 live killmail feed and read its per-day history files into swamp data, keeping to zKillboard's limits: 2 requests/s by default (10/s at most), 6 s after a 404, sequence.json rarely (at most every 10 min, failures included), and a shared hold of at least an hour after a block."
 repository: https://github.com/tgmux/swamp-zkill-r2z2
 labels:
   - eve-online

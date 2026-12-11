@@ -52,13 +52,16 @@ const freshHead = (sequence: number) => ({
   fetchedAt: new Date().toISOString(),
   source: "zkill",
 });
-const cursorAt = (next: number) => ({
+const cursorAt = (next: number, stuckSince: string | null = null) => ({
   next,
   updatedAt: new Date().toISOString(),
   lastKillTime: null,
   lastUploadedAt: null,
+  stuckSince,
   skipped: [],
 });
+const minutesAgo = (m: number) =>
+  new Date(Date.now() - m * 60_000).toISOString();
 
 function written(ctx: ReturnType<typeof createModelTestContext>) {
   const out: Record<string, Record<string, unknown>> = {};
@@ -166,7 +169,10 @@ Deno.test("a cursor on a never-published sequence moves to the next one", async 
   });
   const ctx = createModelTestContext({
     globalArgs,
-    storedResources: { cursor: cursorAt(100), head: freshHead(400) },
+    storedResources: {
+      cursor: cursorAt(100, minutesAgo(10)),
+      head: freshHead(400),
+    },
   });
   await behavior.methods.follow.execute(
     { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
@@ -308,4 +314,198 @@ Deno.test("entry fails clearly on a 404", async () => {
     "not published yet",
   );
   assertEquals(written(ctx)["r2z2-hold"].kind, "quiet");
+});
+
+Deno.test("a first 404 with no kills only notes when the cursor got stuck", async () => {
+  const r = fakeR2z2({ [seq(100)]: notFound });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(100), head: freshHead(400) },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  const cursor = written(ctx).cursor;
+  assertEquals(cursor.next, 100);
+  assert(typeof cursor.stuckSince === "string");
+  assertEquals(r.seen.length, 1); // no probes yet: a 404 can be transient
+});
+
+Deno.test("a second hole is not skipped over: only ids that returned 404 are", async () => {
+  // 100..105 missing, 106 present; 452 missing too (a binary search would
+  // have skipped up to 452 and lost 106..451).
+  const routes: Record<string, () => Response> = {};
+  for (let s = 100; s <= 105; s++) routes[seq(s)] = notFound;
+  routes[seq(106)] = json(entry(106));
+  const r = fakeR2z2(routes);
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      cursor: cursorAt(100, minutesAgo(10)),
+      head: freshHead(800),
+    },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, maxKills: 1, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  const cursor = written(ctx).cursor;
+  assertEquals(cursor.next, 107);
+  const [gap] = cursor.skipped as Array<{ from: number; to: number }>;
+  assertEquals([gap.from, gap.to], [100, 105]);
+});
+
+Deno.test("follow with a cursor needs no sequence.json at all", async () => {
+  const r = fakeR2z2({ [seq(500)]: json(entry(500)), [seq(501)]: notFound });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(500) },
+  });
+  await behavior.methods.follow.execute(
+    { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  assertEquals(written(ctx).cursor.next, 501);
+  assert(!r.seen.some((u) => u.endsWith("sequence.json")));
+});
+
+Deno.test("a failed sequence.json is not requested again within the interval", async () => {
+  const fail = () => new Response("oops", { status: 503 });
+  const r = fakeR2z2({ "/ephemeral/sequence.json": fail });
+  const first = createModelTestContext({ globalArgs });
+  await assertRejects(() =>
+    behavior.methods.head.execute(
+      { _fetch: r.fetch, _sleep: noSleep },
+      first.context,
+    )
+  );
+  const attempt = written(first)["head-attempt"];
+  assert(attempt, "failed attempt recorded");
+  const requests = r.seen.length; // 3: two retries
+  const second = createModelTestContext({
+    globalArgs,
+    storedResources: { "head-attempt": attempt },
+  });
+  await assertRejects(
+    () =>
+      behavior.methods.head.execute(
+        { _fetch: r.fetch, _sleep: noSleep },
+        second.context,
+      ),
+    Error,
+    "not retried before",
+  );
+  assertEquals(r.seen.length, requests);
+});
+
+Deno.test("consecutive unusable entries stop the run without skipping them", async () => {
+  const bad = json({ nonsense: true });
+  const r = fakeR2z2({
+    [seq(20)]: json(entry(20)),
+    [seq(21)]: bad,
+    [seq(22)]: bad,
+    [seq(23)]: bad,
+  });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: cursorAt(20), head: freshHead(20) },
+  });
+  await assertRejects(
+    () =>
+      behavior.methods.follow.execute(
+        { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+        ctx.context,
+      ),
+    Error,
+    "consecutive unusable entries",
+  );
+  const w = written(ctx);
+  assertEquals(w.cursor.next, 21); // kept 20, did not skip 21..23
+  assertEquals(w.cursor.skipped, []);
+  assertEquals((w.kills.kills as unknown[]).length, 1);
+});
+
+Deno.test("an unreadable stored cursor fails instead of restarting at the head", async () => {
+  const r = fakeR2z2({});
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: { cursor: { position: 500 } },
+  });
+  await assertRejects(
+    () =>
+      behavior.methods.follow.execute(
+        { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+        ctx.context,
+      ),
+    Error,
+    "does not parse",
+  );
+  assertEquals(r.seen.length, 0);
+});
+
+Deno.test("a cursor far past the head is reported, not followed", async () => {
+  const r = fakeR2z2({ [seq(999_000)]: notFound });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      cursor: cursorAt(999_000, minutesAgo(10)),
+      head: freshHead(400),
+    },
+  });
+  await assertRejects(
+    () =>
+      behavior.methods.follow.execute(
+        { ...followArgs, _fetch: r.fetch, _sleep: noSleep },
+        ctx.context,
+      ),
+    Error,
+    "past the feed head",
+  );
+});
+
+Deno.test("start accepts a sequence id given as a string (from --input)", async () => {
+  const r = fakeR2z2({ [seq(123)]: json(entry(123)), [seq(124)]: notFound });
+  const ctx = createModelTestContext({ globalArgs });
+  const args = behavior.methods.follow.arguments.parse({ start: "123" });
+  await behavior.methods.follow.execute(
+    { ...args, _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  assertEquals(written(ctx).cursor.next, 124);
+  assert(!r.seen.some((u) => u.endsWith("sequence.json")));
+});
+
+Deno.test("history refuses impossible and future days without a request", async () => {
+  const r = fakeR2z2({});
+  const ctx = createModelTestContext({ globalArgs });
+  for (const day of ["2026-02-31", "2999-01-01", "2006-01-01"]) {
+    await assertRejects(() =>
+      behavior.methods.history.execute({ day, _fetch: r.fetch }, ctx.context)
+    );
+  }
+  assertEquals(r.seen.length, 0);
+});
+
+Deno.test("a hold recorded for another host is ignored", async () => {
+  const r = fakeR2z2({ "/ephemeral/sequence.json": json({ sequence: 5 }) });
+  const ctx = createModelTestContext({
+    globalArgs,
+    storedResources: {
+      "r2z2-hold": {
+        until: new Date(Date.now() + 3_600_000).toISOString(),
+        reason: "test server",
+        kind: "block",
+        blocks: 1,
+        lastBlockUntil: new Date(Date.now() + 3_600_000).toISOString(),
+        host: "r2z2.test.example",
+        recordedAt: new Date().toISOString(),
+      },
+    },
+  });
+  await behavior.methods.head.execute(
+    { _fetch: r.fetch, _sleep: noSleep },
+    ctx.context,
+  );
+  assertEquals(r.seen.length, 1);
 });
